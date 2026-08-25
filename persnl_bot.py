@@ -1,39 +1,39 @@
 import asyncio
 import logging
 import json
-from pymongo import MongoClient, ASCENDING, DESCENDING
-import aiohttp
 import os
 import random
 import re
-from datetime import datetime, timedelta
+import time
+import base64
+import hashlib
+import traceback
+import pickle
+from collections import Counter, deque
+from datetime import datetime, timedelta, timezone
+
+import aiohttp
+import numpy as np
+from dotenv import load_dotenv
+from pymongo import MongoClient, ASCENDING, DESCENDING
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.preprocessing import StandardScaler
+
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, InputMediaVideo, InputMediaDocument
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes, MessageHandler, filters
 from telegram.constants import ParseMode
 from telegram.error import NetworkError, TimedOut, RetryAfter
-import pandas as pd
-from io import BytesIO
-from PIL import Image, ImageDraw, ImageFont
-import time
-import base64
-from collections import Counter, deque
-import numpy as np
-import pickle
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.preprocessing import StandardScaler
-import hashlib
-import traceback
 
-# Pyrogram for user account (premium emoji support)
-from pyrogram import Client
-from pyrogram.errors import FloodWait, PeerIdInvalid, ChannelInvalid, ChannelPrivate, UserNotParticipant
-from pyrogram.enums import ParseMode as PyrogramParseMode
-from pyrogram.types import InputMediaPhoto as PyrogramInputMediaPhoto
-from pyrogram.types import InputMediaVideo as PyrogramInputMediaVideo
-from pyrogram.types import InputMediaDocument as PyrogramInputMediaDocument
+# Load environment variables from .env (BOT_TOKEN, MONGO_URI, ...)
+load_dotenv()
 
-MONGO_URI = "mongodb+srv://avinash:avinash12@cluster0.wnwd1fv.mongodb.net/?appName=Cluster0"
-MONGO_DB_NAME = "maxie1min"
+MONGO_URI = os.getenv("MONGO_URI", "")
+MONGO_DB_NAME = os.getenv("MONGO_DB_NAME", "maxie1min")
+
+
+def utc_now():
+    """Return the current UTC datetime (naive), replacing the deprecated datetime.utcnow()."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 # Configure logging
 logging.basicConfig(
@@ -42,7 +42,7 @@ logging.basicConfig(
 )
 
 class WinGoBotEnhanced:
-    def __init__(self, bot_token, api_id=None, api_hash=None, phone=None):
+    def __init__(self, bot_token):
         self.bot_token = bot_token
         self.mongo_client = None
         self.mongo = None
@@ -50,15 +50,6 @@ class WinGoBotEnhanced:
         
         # Connect to MongoDB
         self.connect_mongo()
-        
-        # User account variables
-        self.api_id = api_id
-        self.api_hash = api_hash
-        self.phone = phone
-        self.user_app = None
-        self.use_user_account = bool(api_id and api_hash and phone)
-        self.resolved_peers = {}
-        self.failed_peers = set()
 
         # Store emoji placeholders for auto-detection
         self.emoji_placeholders = {}
@@ -205,6 +196,8 @@ class WinGoBotEnhanced:
     def connect_mongo(self):
         """Connect to MongoDB"""
         try:
+            if not MONGO_URI:
+                raise RuntimeError("MONGO_URI is not set! Add it to the .env file or set the environment variable.")
             self.mongo_client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000)
             self.mongo_client.admin.command('ping')
             self.mongo = self.mongo_client[MONGO_DB_NAME]
@@ -279,12 +272,12 @@ class WinGoBotEnhanced:
                 'ai_correct_predictions': self.ai_correct_predictions,
                 'ai_total_predictions': self.ai_total_predictions,
                 'ai_learning_cycles': self.ai_learning_cycles,
-                'updated_at': datetime.utcnow()
+                'updated_at': utc_now()
             }
             
             self.mongo.ai_models.update_one(
                 {'_id': 'current_model'},
-                {'$set': {'model_data': model_data, 'updated_at': datetime.utcnow()}},
+                {'$set': {'model_data': model_data, 'updated_at': utc_now()}},
                 upsert=True
             )
             logging.info(f"✅ AI Model saved to MongoDB: Accuracy = {self.ai_accuracy:.2%}")
@@ -439,7 +432,7 @@ class WinGoBotEnhanced:
                 'pattern': pattern_hash,
                 'total_occurrences': 0,
                 'correct_predictions': 0,
-                'last_seen': datetime.utcnow().isoformat(),
+                'last_seen': utc_now().isoformat(),
                 'prediction_history': []
             }
         
@@ -450,11 +443,11 @@ class WinGoBotEnhanced:
             pattern_data['correct_predictions'] += 1
         
         pattern_data['success_rate'] = pattern_data['correct_predictions'] / pattern_data['total_occurrences']
-        pattern_data['last_seen'] = datetime.utcnow().isoformat()
+        pattern_data['last_seen'] = utc_now().isoformat()
         pattern_data['prediction_history'].append({
             'prediction': prediction,
             'was_correct': was_correct,
-            'timestamp': datetime.utcnow().isoformat()
+            'timestamp': utc_now().isoformat()
         })
         
         if len(pattern_data['prediction_history']) > 50:
@@ -470,7 +463,7 @@ class WinGoBotEnhanced:
             'pattern_hash': pattern_hash,
             'prediction': prediction,
             'was_correct': was_correct,
-            'timestamp': datetime.utcnow(),
+            'timestamp': utc_now(),
             'ai_confidence': getattr(self, 'last_ai_confidence', 0.5),
             'success_rate': pattern_data['success_rate']
         }
@@ -856,7 +849,7 @@ class WinGoBotEnhanced:
         try:
             self.mongo.meta.update_one(
                 {'_id': 'emoji_config'},
-                {'$set': {'data': self.emoji_config, 'updated_at': datetime.utcnow()}},
+                {'$set': {'data': self.emoji_config, 'updated_at': utc_now()}},
                 upsert=True
             )
             logging.info("✅ Emoji configuration saved to MongoDB")
@@ -886,7 +879,7 @@ class WinGoBotEnhanced:
         return text
 
     def convert_placeholder_to_premium_emoji(self, text, for_channel=False):
-        """Convert placeholders in text to premium emojis for sending"""
+        """Convert placeholders in text to regular emojis for sending (the bot sends everything)."""
         if not text:
             return text
         
@@ -894,25 +887,10 @@ class WinGoBotEnhanced:
             if 'placeholder_to_emoji' not in self.emoji_config:
                 self.ensure_emoji_config_keys()
             
-            # For regular bot or non-premium, use regular emojis
-            if not for_channel or not self.use_user_account:
-                for placeholder, emoji in self.emoji_config['placeholder_to_emoji'].items():
-                    if placeholder in text:
-                        text = text.replace(placeholder, emoji)
-                return text
-            
-            # For premium user account, use premium emojis
-            if for_channel and self.use_user_account:
-                # First replace with premium emojis if available
-                for placeholder_key, premium_emoji in self.emoji_config['premium_emojis'].items():
-                    placeholder_format = f"{{{placeholder_key}}}"
-                    if placeholder_format in text:
-                        text = text.replace(placeholder_format, premium_emoji)
-                
-                # Then replace any remaining placeholders with regular emojis
-                for placeholder, emoji in self.emoji_config['placeholder_to_emoji'].items():
-                    if placeholder in text:
-                        text = text.replace(placeholder, emoji)
+            # Bots cannot send Telegram Premium emojis, so always use regular emojis
+            for placeholder, emoji in self.emoji_config['placeholder_to_emoji'].items():
+                if placeholder in text:
+                    text = text.replace(placeholder, emoji)
             
             return text
         
@@ -995,425 +973,126 @@ class WinGoBotEnhanced:
             logging.error(f"❌ Error in auto-detect and convert: {e}")
             return message_text
 
-    async def initialize_user_client(self):
-        """Initialize Pyrogram user client with better error handling"""
-        if not self.use_user_account:
-            logging.warning("User account not configured. Using regular emojis.")
-            return False
-        
-        try:
-            self.user_app = Client(
-                "user_session",
-                api_id=self.api_id,
-                api_hash=self.api_hash,
-                phone_number=self.phone,
-                in_memory=False
-            )
-            
-            await self.user_app.start()
-            
-            me = await self.user_app.get_me()
-            logging.info(f"✅ User account connected: {me.first_name} (@{me.username})")
-            
-            if hasattr(me, 'is_premium') and me.is_premium:
-                logging.info("✅ Premium account detected!")
-            
-            await self.resolve_all_channels()
-            
-            return True
-            
-        except Exception as e:
-            logging.error(f"❌ Failed to initialize user account: {e}")
-            self.use_user_account = False
-            return False
-
-    async def resolve_all_channels(self):
-        """Resolve all channel peers with better error handling"""
-        if not self.user_app or not self.active_channels:
-            return
-        
-        logging.info("🔍 Resolving all channels...")
-        
-        for channel in self.active_channels:
-            try:
-                if channel in self.failed_peers:
-                    continue
-                
-                channel_clean = channel.strip()
-                
-                if channel_clean.startswith('@'):
-                    try:
-                        chat = await self.user_app.get_chat(channel_clean)
-                        self.resolved_peers[channel_clean] = chat.id
-                        logging.info(f"✅ Resolved {channel_clean} -> {chat.id}")
-                    except (PeerIdInvalid, ChannelInvalid, ChannelPrivate, UserNotParticipant) as e:
-                        logging.warning(f"⚠️ Cannot access channel {channel_clean}: {e}")
-                        self.failed_peers.add(channel_clean)
-                    except Exception as e:
-                        logging.error(f"❌ Failed to resolve {channel_clean}: {e}")
-                        self.failed_peers.add(channel_clean)
-                        
-                elif channel_clean.lstrip('-').isdigit():
-                    channel_id = int(channel_clean)
-                    try:
-                        chat = await self.user_app.get_chat(channel_id)
-                        self.resolved_peers[channel_clean] = channel_id
-                        logging.info(f"✅ Verified channel ID: {channel_clean} -> {chat.title if hasattr(chat, 'title') else 'Unknown'}")
-                    except (PeerIdInvalid, ChannelInvalid, ChannelPrivate, UserNotParticipant) as e:
-                        logging.warning(f"⚠️ Cannot access channel {channel_clean}: {e}")
-                        self.failed_peers.add(channel_clean)
-                    except Exception as e:
-                        logging.error(f"❌ Failed to resolve channel ID {channel_clean}: {e}")
-                        self.failed_peers.add(channel_clean)
-                else:
-                    logging.warning(f"⚠️ Invalid channel format: {channel_clean}")
-                    self.failed_peers.add(channel_clean)
-                
-            except Exception as e:
-                logging.error(f"❌ Failed to resolve {channel}: {e}")
-                self.failed_peers.add(channel)
-
-    async def download_media_for_user_account(self, file_id, context: ContextTypes.DEFAULT_TYPE):
-        """Download media file for user account sending"""
-        try:
-            file = await context.bot.get_file(file_id)
-            file_bytes = await file.download_as_bytearray()
-            file_stream = BytesIO(file_bytes)
-            
-            if hasattr(file, 'file_path') and file.file_path:
-                filename = file.file_path.split('/')[-1]
-            else:
-                filename = f"media_{file_id}.jpg"
-            
-            file_stream.name = filename
-            return file_stream
-            
-        except Exception as e:
-            logging.error(f"❌ Failed to download media for user account: {e}")
-            return None
-
-    async def send_via_user_account(self, chat_id, text=None, media_type=None, media_file=None, caption=None, media_group=None, context=None):
-        """Send message using Pyrogram with better error handling - ALWAYS USE USER ACCOUNT FOR CHANNELS"""
-        if not self.user_app:
-            return False
-        
-        chat_id_clean = chat_id.strip() if isinstance(chat_id, str) else chat_id
-        
-        if chat_id_clean in self.failed_peers:
-            logging.info(f"⚠️ Skipping failed peer: {chat_id_clean}")
-            return False
-        
-        try:
-            target_id = None
-            
-            if chat_id_clean in self.resolved_peers:
-                target_id = self.resolved_peers[chat_id_clean]
-            else:
-                try:
-                    if isinstance(chat_id_clean, str) and chat_id_clean.startswith('@'):
-                        chat = await self.user_app.get_chat(chat_id_clean)
-                        target_id = chat.id
-                        self.resolved_peers[chat_id_clean] = target_id
-                        logging.info(f"✅ Resolved channel {chat_id_clean} to ID {target_id}")
-                    elif isinstance(chat_id_clean, str) and chat_id_clean.lstrip('-').isdigit():
-                        target_id = int(chat_id_clean)
-                        try:
-                            chat = await self.user_app.get_chat(target_id)
-                            self.resolved_peers[chat_id_clean] = target_id
-                            logging.info(f"✅ Verified channel ID {target_id}: {chat.title if hasattr(chat, 'title') else 'Unknown'}")
-                        except (PeerIdInvalid, ChannelInvalid, ChannelPrivate, UserNotParticipant) as e:
-                            logging.warning(f"⚠️ Channel {target_id} may not be accessible: {e}")
-                            self.failed_peers.add(chat_id_clean)
-                            return False
-                    elif isinstance(chat_id_clean, int):
-                        target_id = chat_id_clean
-                        try:
-                            chat = await self.user_app.get_chat(target_id)
-                            self.resolved_peers[str(chat_id_clean)] = target_id
-                        except (PeerIdInvalid, ChannelInvalid, ChannelPrivate, UserNotParticipant) as e:
-                            logging.warning(f"⚠️ Channel {target_id} may not be accessible: {e}")
-                            self.failed_peers.add(str(chat_id_clean))
-                            return False
-                    else:
-                        logging.error(f"❌ Invalid channel format: {chat_id_clean}")
-                        return False
-                except (PeerIdInvalid, ChannelInvalid, ChannelPrivate, UserNotParticipant) as e:
-                    logging.error(f"❌ Cannot access channel {chat_id_clean}: {e}")
-                    self.failed_peers.add(chat_id_clean)
-                    return False
-            
-            # Send message using user account
-            if media_group and len(media_group) > 1:
-                logging.info(f"📸 Sending media group with {len(media_group)} items via user account to {chat_id_clean}")
-                
-                pyrogram_media = []
-                for i, media_item in enumerate(media_group):
-                    file_stream = await self.download_media_for_user_account(media_item['media'], context)
-                    if not file_stream:
-                        logging.error(f"❌ Failed to download media for user account: {media_item['media']}")
-                        continue
-                    
-                    if media_item['type'] == 'photo':
-                        media = PyrogramInputMediaPhoto(
-                            media=file_stream,
-                            caption=media_item.get('caption', '') if i == 0 else None,
-                            parse_mode=PyrogramParseMode.HTML if media_item.get('caption') else None
-                        )
-                    elif media_item['type'] == 'video':
-                        media = PyrogramInputMediaVideo(
-                            media=file_stream,
-                            caption=media_item.get('caption', '') if i == 0 else None,
-                            parse_mode=PyrogramParseMode.HTML if media_item.get('caption') else None
-                        )
-                    elif media_item['type'] == 'document':
-                        media = PyrogramInputMediaDocument(
-                            media=file_stream,
-                            caption=media_item.get('caption', '') if i == 0 else None,
-                            parse_mode=PyrogramParseMode.HTML if media_item.get('caption') else None
-                        )
-                    else:
-                        media = PyrogramInputMediaPhoto(
-                            media=file_stream,
-                            caption=media_item.get('caption', '') if i == 0 else None,
-                            parse_mode=PyrogramParseMode.HTML if media_item.get('caption') else None
-                        )
-                    pyrogram_media.append(media)
-                
-                if pyrogram_media:
-                    await self.user_app.send_media_group(
-                        chat_id=target_id,
-                        media=pyrogram_media
-                    )
-                    logging.info(f"✅ Media group sent via user account to {chat_id_clean}")
-                    return True
-                else:
-                    logging.error("❌ No valid media items to send")
-                    return False
-                
-            elif media_type and media_file:
-                logging.info(f"📤 Sending {media_type} via user account to {chat_id_clean}")
-                file_stream = await self.download_media_for_user_account(media_file, context)
-                if not file_stream:
-                    logging.error(f"❌ Failed to download media for user account: {media_file}")
-                    return False
-                
-                if media_type == 'photo':
-                    await self.user_app.send_photo(
-                        chat_id=target_id,
-                        photo=file_stream,
-                        caption=caption if caption else None,
-                        parse_mode=PyrogramParseMode.HTML if caption else None
-                    )
-                elif media_type == 'video':
-                    await self.user_app.send_video(
-                        chat_id=target_id,
-                        video=file_stream,
-                        caption=caption if caption else None,
-                        parse_mode=PyrogramParseMode.HTML if caption else None
-                    )
-                elif media_type == 'document':
-                    await self.user_app.send_document(
-                        chat_id=target_id,
-                        document=file_stream,
-                        caption=caption if caption else None,
-                        parse_mode=PyrogramParseMode.HTML if caption else None
-                    )
-                elif media_type == 'animation':
-                    await self.user_app.send_animation(
-                        chat_id=target_id,
-                        animation=file_stream,
-                        caption=caption if caption else None,
-                        parse_mode=PyrogramParseMode.HTML if caption else None
-                    )
-                logging.info(f"✅ Media sent via user account to {chat_id_clean}")
-                return True
-                
-            else:
-                if not text or not text.strip():
-                    logging.error("❌ Text is empty!")
-                    return False
-                
-                # Format text with premium emojis for user account
-                formatted_text = self.format_with_emojis(text, for_channel=True)
-                
-                await self.user_app.send_message(
-                    chat_id=target_id,
-                    text=formatted_text,
-                    parse_mode=PyrogramParseMode.HTML
-                )
-                logging.info(f"✅ Text sent via user account to {chat_id_clean}")
-                return True
-            
-        except FloodWait as e:
-            logging.warning(f"⚠️ FloodWait: Waiting {e.value}s")
-            await asyncio.sleep(e.value)
-            return False
-            
-        except Exception as e:
-            logging.error(f"❌ User account send failed for {chat_id_clean}: {e}")
-            return False
 
     async def send_message_with_retry(self, context: ContextTypes.DEFAULT_TYPE, chat_id, text=None, max_retries=3, for_channel=False, media_type=None, media_file=None, caption=None, media_group=None):
-        """Send message with retry logic - ALWAYS use user account for channels"""
-        
-        # For channel messages, ALWAYS use user account if available
-        use_user_account = for_channel and self.use_user_account and self.user_app
-        
+        """Send message with retry logic - everything is sent via the bot itself.
+        (for_channel is kept for backwards compatibility with the old user-account flow.)"""
+
         for attempt in range(max_retries):
             try:
-                # Use user account for all channel messages
-                if use_user_account:
-                    if media_group and len(media_group) > 1:
-                        success = await self.send_via_user_account(
-                            chat_id, None, None, None, None, media_group, context
+                if media_group and len(media_group) > 1:
+                    logging.info(f"📸 Sending media group with {len(media_group)} items via bot to {chat_id}")
+
+                    telegram_media = []
+                    for i, media_item in enumerate(media_group):
+                        caption_text = media_item.get('caption', '')
+
+                        if caption_text:
+                            caption_text = self.format_with_emojis(caption_text)
+
+                        if media_item['type'] == 'photo':
+                            media = InputMediaPhoto(
+                                media=media_item['media'],
+                                caption=caption_text if i == 0 else None,
+                                parse_mode=ParseMode.HTML if caption_text else None
+                            )
+                        elif media_item['type'] == 'video':
+                            media = InputMediaVideo(
+                                media=media_item['media'],
+                                caption=caption_text if i == 0 else None,
+                                parse_mode=ParseMode.HTML if caption_text else None
+                            )
+                        elif media_item['type'] == 'document':
+                            media = InputMediaDocument(
+                                media=media_item['media'],
+                                caption=caption_text if i == 0 else None,
+                                parse_mode=ParseMode.HTML if caption_text else None
+                            )
+                        telegram_media.append(media)
+
+                    result = await context.bot.send_media_group(
+                        chat_id=chat_id,
+                        media=telegram_media
+                    )
+                    logging.info(f"✅ Media group sent to {chat_id}")
+                    return result
+
+                elif media_type and media_file:
+                    if caption:
+                        caption = self.format_with_emojis(caption)
+
+                    if media_type == 'photo':
+                        result = await context.bot.send_photo(
+                            chat_id=chat_id,
+                            photo=media_file,
+                            caption=caption,
+                            parse_mode=ParseMode.HTML if caption else None
                         )
-                        if success:
-                            return True
-                        else:
-                            logging.warning(f"⚠️ User account failed for {chat_id}, attempt {attempt + 1}")
-                            
-                    elif media_type and media_file:
-                        if caption:
-                            caption = self.format_with_emojis(caption, for_channel=True)
-                        
-                        success = await self.send_via_user_account(
-                            chat_id, None, media_type, media_file, caption, None, context
+                    elif media_type == 'video':
+                        result = await context.bot.send_video(
+                            chat_id=chat_id,
+                            video=media_file,
+                            caption=caption,
+                            parse_mode=ParseMode.HTML if caption else None
                         )
-                        if success:
-                            return True
-                        else:
-                            logging.warning(f"⚠️ User account failed for {chat_id}, attempt {attempt + 1}")
-                            
-                    else:
-                        if not text or not text.strip():
-                            logging.error("❌ Text is empty!")
-                            return False
-                        
-                        final_text = self.format_with_emojis(text, for_channel=True)
-                        
-                        success = await self.send_via_user_account(
-                            chat_id, final_text, None, None, None, None, context
+                    elif media_type == 'document':
+                        result = await context.bot.send_document(
+                            chat_id=chat_id,
+                            document=media_file,
+                            caption=caption,
+                            parse_mode=ParseMode.HTML if caption else None
                         )
-                        if success:
-                            return True
-                        else:
-                            logging.warning(f"⚠️ User account failed for {chat_id}, attempt {attempt + 1}")
-                
-                # Fallback to bot for non-channel messages or if user account fails
+                    elif media_type == 'animation':
+                        result = await context.bot.send_animation(
+                            chat_id=chat_id,
+                            animation=media_file,
+                            caption=caption,
+                            parse_mode=ParseMode.HTML if caption else None
+                        )
+                    logging.info(f"✅ Media sent to {chat_id}")
+                    return result
+
                 else:
-                    if media_group and len(media_group) > 1:
-                        logging.info(f"📸 Sending media group with {len(media_group)} items via bot to {chat_id}")
-                        
-                        telegram_media = []
-                        for i, media_item in enumerate(media_group):
-                            caption_text = media_item.get('caption', '')
-                            
-                            if caption_text:
-                                caption_text = self.format_with_emojis(caption_text, for_channel=False)
-                            
-                            if media_item['type'] == 'photo':
-                                media = InputMediaPhoto(
-                                    media=media_item['media'],
-                                    caption=caption_text if i == 0 else None,
-                                    parse_mode=ParseMode.HTML if caption_text else None
-                                )
-                            elif media_item['type'] == 'video':
-                                media = InputMediaVideo(
-                                    media=media_item['media'],
-                                    caption=caption_text if i == 0 else None,
-                                    parse_mode=ParseMode.HTML if caption_text else None
-                                )
-                            elif media_item['type'] == 'document':
-                                media = InputMediaDocument(
-                                    media=media_item['media'],
-                                    caption=caption_text if i == 0 else None,
-                                    parse_mode=ParseMode.HTML if caption_text else None
-                                )
-                            telegram_media.append(media)
-                        
-                        result = await context.bot.send_media_group(
-                            chat_id=chat_id,
-                            media=telegram_media
-                        )
-                        logging.info(f"✅ Media group sent to {chat_id}")
-                        return result
-                        
-                    elif media_type and media_file:
-                        if caption:
-                            caption = self.format_with_emojis(caption, for_channel=False)
-                        
-                        if media_type == 'photo':
-                            result = await context.bot.send_photo(
-                                chat_id=chat_id,
-                                photo=media_file,
-                                caption=caption,
-                                parse_mode=ParseMode.HTML if caption else None
-                            )
-                        elif media_type == 'video':
-                            result = await context.bot.send_video(
-                                chat_id=chat_id,
-                                video=media_file,
-                                caption=caption,
-                                parse_mode=ParseMode.HTML if caption else None
-                            )
-                        elif media_type == 'document':
-                            result = await context.bot.send_document(
-                                chat_id=chat_id,
-                                document=media_file,
-                                caption=caption,
-                                parse_mode=ParseMode.HTML if caption else None
-                            )
-                        elif media_type == 'animation':
-                            result = await context.bot.send_animation(
-                                chat_id=chat_id,
-                                animation=media_file,
-                                caption=caption,
-                                parse_mode=ParseMode.HTML if caption else None
-                            )
-                        logging.info(f"✅ Media sent to {chat_id}")
-                        return result
-                        
-                    else:
-                        if not text or not text.strip():
-                            logging.error("❌ Text is empty!")
-                            return False
-                        
-                        final_text = self.format_with_emojis(text, for_channel=False)
-                        
-                        # Clean HTML tags for regular bot
-                        clean_text = re.sub(r'<emoji id=\d+>([^<]+)</emoji>', r'\1', final_text)
-                        
-                        if not clean_text or not clean_text.strip():
-                            logging.error("❌ Clean text is empty!")
-                            return False
-                        
-                        result = await context.bot.send_message(
-                            chat_id=chat_id,
-                            text=clean_text,
-                            parse_mode=None
-                        )
-                        logging.info(f"✅ Text message sent to {chat_id}")
-                        return result
-                
+                    if not text or not text.strip():
+                        logging.error("❌ Text is empty!")
+                        return False
+
+                    final_text = self.format_with_emojis(text)
+
+                    # Clean HTML tags for regular bot
+                    clean_text = re.sub(r'<emoji id=\d+>([^<]+)</emoji>', r'\1', final_text)
+
+                    if not clean_text or not clean_text.strip():
+                        logging.error("❌ Clean text is empty!")
+                        return False
+
+                    result = await context.bot.send_message(
+                        chat_id=chat_id,
+                        text=clean_text,
+                        parse_mode=None
+                    )
+                    logging.info(f"✅ Text message sent to {chat_id}")
+                    return result
+
             except NetworkError as e:
                 logging.warning(f"⚠️ Network error on attempt {attempt + 1}/{max_retries}: {e}")
                 if attempt < max_retries - 1:
                     await asyncio.sleep(2 ** attempt)
-                    
+
             except TimedOut as e:
                 logging.warning(f"⚠️ Timeout on attempt {attempt + 1}/{max_retries}: {e}")
                 if attempt < max_retries - 1:
                     await asyncio.sleep(2 ** attempt)
-                    
+
             except RetryAfter as e:
                 logging.warning(f"⚠️ Rate limited, waiting {e.retry_after}s")
                 await asyncio.sleep(e.retry_after)
-                
+
             except Exception as e:
                 logging.error(f"❌ Error sending message to {chat_id}: {e}")
                 if attempt < max_retries - 1:
                     await asyncio.sleep(2 ** attempt)
-        
+
         return False
 
     def load_config(self):
@@ -1485,7 +1164,7 @@ class WinGoBotEnhanced:
             
             self.mongo.meta.update_one(
                 {'_id': 'wingo_config'},
-                {'$set': {'data': self.config, 'updated_at': datetime.utcnow()}},
+                {'$set': {'data': self.config, 'updated_at': utc_now()}},
                 upsert=True
             )
             logging.info(f"✅ Configuration saved to MongoDB. Active channels: {len(self.active_channels)}")
@@ -1787,7 +1466,7 @@ class WinGoBotEnhanced:
                             self.pattern_memory.append({
                                 'result': item['big_small'],
                                 'number': item['number'],
-                                'timestamp': datetime.utcnow()
+                                'timestamp': utc_now()
                             })
                             self.number_memory.append(item['number'])
                             self.recent_results.append(item['big_small'])
@@ -2013,8 +1692,8 @@ class WinGoBotEnhanced:
             return str(int(numbers[-1]) + 1) if numbers else "000001"
 
     def get_current_session(self):
-        utc_now = datetime.utcnow()
-        ist_now = utc_now + timedelta(hours=5, minutes=30)
+        now_utc = utc_now()
+        ist_now = now_utc + timedelta(hours=5, minutes=30)
         
         current_hour = ist_now.hour
         current_minute = ist_now.minute
@@ -2161,14 +1840,14 @@ class WinGoBotEnhanced:
                         'result': result,
                         'was_correct': is_win,
                         'pattern_hash': pattern_hash,
-                        'timestamp': datetime.utcnow()
+                        'timestamp': utc_now()
                     })
                     self.mongo.ai_predictions.insert_one({
                         'prediction': self.current_prediction_choice,
                         'result': result,
                         'was_correct': is_win,
                         'pattern_hash': pattern_hash,
-                        'timestamp': datetime.utcnow()
+                        'timestamp': utc_now()
                     })
                 
                 if is_win:
@@ -2793,7 +2472,6 @@ class WinGoBotEnhanced:
             advanced_menu = [
                 [InlineKeyboardButton("🔄 Reset Session", callback_data="reset_table")],
                 [InlineKeyboardButton("🔄 Restart Bot", callback_data="restart_bot")],
-                [InlineKeyboardButton("🔍 Resolve Peers", callback_data="resolve_peers")],
                 [InlineKeyboardButton("🔙 Back to Main", callback_data="main_menu")]
             ]
             return InlineKeyboardMarkup(advanced_menu)
@@ -2932,7 +2610,6 @@ class WinGoBotEnhanced:
 • Session: {current_session}
 • Time: {current_hour:02d}:{current_minute:02d}
 • Status: {'🟢 ACTIVE' if is_operational else '🔴 SLEEP'}
-• User Account: {'🟢 Active' if self.use_user_account and self.user_app else '🔴 Inactive'}
 • AI Status: {'🟢 Learning' if self.ai_total_predictions > 0 else '🟡 Training'}"""
                 
                 await query.edit_message_text(stats_text, reply_markup=self.get_keyboard('main'))
@@ -3735,7 +3412,7 @@ Current Status:
 • Show Promo Text: {'✅ Enabled' if channel_config['show_promo'] else '❌ Disabled'}
 • Custom Break: {'✅ Enabled' if channel_config.get('custom_break_enabled', False) else '❌ Disabled'}
 • Break Mode: {'🔄 Sequential' if channel_config.get('custom_break_mode', 'sequential') == 'sequential' else '🎲 Random'}
-• Premium Emojis: {'✅ Auto Convert' if self.use_user_account else '🔴 Manual Only'}
+• Emojis: ✅ Bot Sending (Regular Emojis)
 • AI Pattern Detection: ✅ Enabled
 
 Toggle features on/off:"""
@@ -3770,7 +3447,7 @@ Features:
 • Custom Break: {'✅ Enabled' if channel_config.get('custom_break_enabled', False) else '❌ Disabled'}
 • Break Mode: {'🔄 Sequential' if channel_config.get('custom_break_mode', 'sequential') == 'sequential' else '🎲 Random'}
 • Break Delay: {channel_config.get('custom_break_delay', 5)} minutes
-• Premium Emojis: {'✅ Auto Convert Enabled' if self.use_user_account else '❌ Manual Only'}
+• Emojis: ✅ Bot Sending (Regular Emojis)
 • AI Pattern Detection: ✅ Enabled
 
 Custom Break Messages: {len(messages)} messages
@@ -3883,10 +3560,6 @@ Use the templates menu to edit any of these."""
                         del self.channel_configs[channel_id]
                     if channel_id in self.channel_prediction_status:
                         del self.channel_prediction_status[channel_id]
-                    if channel_id in self.resolved_peers:
-                        del self.resolved_peers[channel_id]
-                    if channel_id in self.failed_peers:
-                        self.failed_peers.remove(channel_id)
                     if channel_id in self.custom_break_messages:
                         del self.custom_break_messages[channel_id]
                     if channel_id in self.custom_break_schedules:
@@ -3941,24 +3614,8 @@ Use the templates menu to edit any of these."""
                 
             elif data == 'restart_bot':
                 await query.edit_message_text("🔄 Restarting bot...")
-                if self.user_app and self.use_user_account:
-                    await self.user_app.stop()
                 raise SystemExit(1)
-                
-            elif data == 'resolve_peers':
-                if self.use_user_account and self.user_app:
-                    await query.edit_message_text("🔍 Resolving peers...")
-                    await self.resolve_all_channels()
-                    await query.edit_message_text(
-                        "✅ Peers resolved successfully!",
-                        reply_markup=self.get_keyboard('advanced')
-                    )
-                else:
-                    await query.edit_message_text(
-                        "❌ User account not active",
-                        reply_markup=self.get_keyboard('advanced')
-                    )
-                
+                    
         except Exception as e:
             logging.error(f"Callback error: {e}")
             import traceback
@@ -4007,7 +3664,7 @@ Use the templates menu to edit any of these."""
                 await message.reply_text(
                     f"✅ {template_display} template updated for {channel_id}!\n"
                     f"🎯 Emojis were auto-converted to placeholders.\n"
-                    f"🎯 Premium emojis will be used when sending."
+                    f"🎯 Emojis will be applied automatically when sending."
                 )
                 del self.user_state[chat_id]
             else:
@@ -4022,10 +3679,7 @@ Use the templates menu to edit any of these."""
                         self.channel_prediction_status[text] = True
                         self.save_config()
                         
-                        if self.use_user_account and self.user_app:
-                            await self.resolve_all_channels()
-                        
-                        await message.reply_text(f"✅ Channel {text} added successfully!\n\nNote: User account must be a member of this channel to send messages.")
+                        await message.reply_text(f"✅ Channel {text} added successfully!\n\nNote: Make the bot an admin of this channel so it can post messages.")
                         logging.info(f"✅ Channel added: {text}")
                         
                     except Exception as e:
@@ -4363,13 +4017,6 @@ Use the templates menu to edit any of these."""
         logging.info("⏯️ FEATURE: Individual Channel Prediction Control")
         logging.info("🤖 AI: Learns from every result")
         
-        if self.use_user_account:
-            success = await self.initialize_user_client()
-            if success:
-                logging.info("✅ User account ready for premium emojis")
-            else:
-                logging.warning("⚠️ Using regular emojis")
-        
         while True:
             try:
                 if not self.active_channels:
@@ -4552,17 +4199,15 @@ Use the templates menu to edit any of these."""
         logging.info("🎯 CONTROL: Start/Pause predictions for each channel individually")
         logging.info("⚡ AI: Auto-saves and retrains periodically")
         logging.info("💾 MongoDB: All data stored in MongoDB")
-        logging.info("👤 User Account: Sending all channel messages via user account for premium emojis")
-        logging.info("📝 TEMPLATES: All templates use placeholders, auto-converted to premium emojis")
+        logging.info("🤖 SENDING: All messages are sent by the bot itself (no user account login needed)")
+        logging.info("📝 TEMPLATES: All templates use placeholders, auto-converted to emojis")
         
         application.run_polling()
 
 if __name__ == "__main__":
-    BOT_TOKEN = "8030162642:AAG4Gbe2pyQv8ZreGyw8vTEhKvVKY2Eiugw"
+    BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+    if not BOT_TOKEN:
+        raise RuntimeError("BOT_TOKEN is not set! Add it to the .env file or set the environment variable.")
     
-    API_ID = 21538384
-    API_HASH = "9b8e9b10a5c34b67054aceca02bf423e"
-    PHONE = "+916200418776"
-    
-    bot = WinGoBotEnhanced(BOT_TOKEN, api_id=API_ID, api_hash=API_HASH, phone=PHONE)
+    bot = WinGoBotEnhanced(BOT_TOKEN)
     bot.run()

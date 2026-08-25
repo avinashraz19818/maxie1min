@@ -2,3 +2,6 @@
 *.log
 bot.pid
 __pycache__/
+.env
+*.session
+*.session-journal
