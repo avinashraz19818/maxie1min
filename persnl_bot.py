@@ -19,10 +19,10 @@ from pymongo import MongoClient, ASCENDING, DESCENDING
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.preprocessing import StandardScaler
 
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, InputMediaVideo, InputMediaDocument
+from telegram import Update, MessageEntity, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, InputMediaVideo, InputMediaDocument
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes, MessageHandler, filters
 from telegram.constants import ParseMode
-from telegram.error import NetworkError, TimedOut, RetryAfter
+from telegram.error import NetworkError, TimedOut, RetryAfter, BadRequest
 
 # Load environment variables from .env (BOT_TOKEN, MONGO_URI, ...)
 load_dotenv()
@@ -879,7 +879,7 @@ class WinGoBotEnhanced:
         return text
 
     def convert_placeholder_to_premium_emoji(self, text, for_channel=False):
-        """Convert placeholders in text to regular emojis for sending (the bot sends everything)."""
+        """Convert placeholders to premium custom emoji tags, with regular emoji fallback."""
         if not text:
             return text
         
@@ -887,7 +887,14 @@ class WinGoBotEnhanced:
             if 'placeholder_to_emoji' not in self.emoji_config:
                 self.ensure_emoji_config_keys()
             
-            # Bots cannot send Telegram Premium emojis, so always use regular emojis
+            # Premium custom emoji tags first (Bot API 9.4+ lets bots send these
+            # as long as the bot owner has Telegram Premium)
+            for key, tag in self.emoji_config.get('premium_emojis', {}).items():
+                placeholder = f"{{{key}}}"
+                if placeholder in text:
+                    text = text.replace(placeholder, tag)
+            
+            # Any remaining placeholders -> regular emojis
             for placeholder, emoji in self.emoji_config['placeholder_to_emoji'].items():
                 if placeholder in text:
                     text = text.replace(placeholder, emoji)
@@ -910,6 +917,175 @@ class WinGoBotEnhanced:
                 if placeholder in text:
                     text = text.replace(placeholder, emoji)
             return text
+
+    # ---------------- PREMIUM CUSTOM EMOJI ENGINE (Bot API 9.4+, Feb 2026) ----------------
+    # Bots can now send Telegram Premium (custom) emojis via MessageEntity custom_emoji
+    # as long as the bot OWNER has Telegram Premium. Channels are not officially listed
+    # as supported, so every send falls back to regular emojis automatically if
+    # Telegram rejects the premium entities.
+
+    PREMIUM_TAG_RE = re.compile(
+        r'<(?:tg-emoji emoji-id|emoji id)="?(\d+)"?>(.*?)</(?:tg-emoji|emoji)>',
+        re.DOTALL
+    )
+
+    @staticmethod
+    def _utf16_len(s):
+        """Length of a string in UTF-16 code units (Bot API entity offsets use these)."""
+        return len(s.encode('utf-16-le')) // 2
+
+    def convert_regular_emojis_to_premium(self, text):
+        """Auto-convert standalone regular emojis into premium custom emoji tags.
+        Content that is already inside a custom emoji tag is left untouched."""
+        if not text:
+            return text
+        try:
+            if 'emoji_to_placeholder' not in self.emoji_config:
+                self.ensure_emoji_config_keys()
+            premium = self.emoji_config.get('premium_emojis', {})
+            mapping = self.emoji_config.get('emoji_to_placeholder', {})
+
+            def upgrade_segment(segment):
+                for emoji, placeholder in mapping.items():
+                    key = placeholder.strip('{}')
+                    tag = premium.get(key)
+                    if tag and emoji in segment:
+                        segment = segment.replace(emoji, tag)
+                return segment
+
+            parts = []
+            pos = 0
+            for m in self.PREMIUM_TAG_RE.finditer(text):
+                parts.append(upgrade_segment(text[pos:m.start()]))
+                parts.append(m.group(0))
+                pos = m.end()
+            parts.append(upgrade_segment(text[pos:]))
+            return ''.join(parts)
+        except Exception as e:
+            logging.error(f"❌ Error converting regular emojis to premium: {e}")
+            return text
+
+    def build_custom_emoji_entities(self, text):
+        """Parse custom emoji tags into (plain_text, entities) with UTF-16 offsets."""
+        if not text:
+            return text, []
+        plain_parts = []
+        entities = []
+        pos = 0
+        utf16_pos = 0
+        for m in self.PREMIUM_TAG_RE.finditer(text):
+            chunk = text[pos:m.start()]
+            inner = m.group(2)
+            plain_parts.append(chunk)
+            plain_parts.append(inner)
+            utf16_pos += self._utf16_len(chunk)
+            entities.append(MessageEntity(
+                MessageEntity.CUSTOM_EMOJI,
+                offset=utf16_pos,
+                length=self._utf16_len(inner),
+                custom_emoji_id=m.group(1)
+            ))
+            utf16_pos += self._utf16_len(inner)
+            pos = m.end()
+        plain_parts.append(text[pos:])
+        return ''.join(plain_parts), entities
+
+    def apply_premium_emojis(self, text):
+        """Full premium pipeline: placeholders + regular emojis -> (plain_text, entities)."""
+        if not text:
+            return text, None
+        try:
+            tagged = self.convert_placeholder_to_premium_emoji(text)
+            tagged = self.convert_regular_emojis_to_premium(tagged)
+            plain, entities = self.build_custom_emoji_entities(tagged)
+            return plain, (entities if entities else None)
+        except Exception as e:
+            logging.error(f"❌ Error applying premium emojis: {e}")
+            return text, None
+
+    async def reply_premium(self, message, text, **kwargs):
+        """reply_text wrapper: premium emojis with automatic regular-emoji fallback."""
+        plain, entities = self.apply_premium_emojis(text)
+        try:
+            return await message.reply_text(plain, entities=entities, parse_mode=None, **kwargs)
+        except BadRequest:
+            logging.warning("⚠️ Premium emojis rejected, retrying with regular emojis")
+            return await message.reply_text(plain, parse_mode=None, **kwargs)
+
+    async def edit_premium(self, query, text, **kwargs):
+        """edit_message_text wrapper: premium emojis with automatic fallback."""
+        plain, entities = self.apply_premium_emojis(text)
+        try:
+            return await query.edit_message_text(plain, entities=entities, parse_mode=None, **kwargs)
+        except BadRequest:
+            logging.warning("⚠️ Premium emojis rejected, retrying with regular emojis")
+            return await query.edit_message_text(plain, parse_mode=None, **kwargs)
+
+    def build_media_group_inputs(self, media_group, with_entities=True):
+        """Build InputMedia list for a media group with optional premium caption entities."""
+        telegram_media = []
+        for i, media_item in enumerate(media_group):
+            caption_text = media_item.get('caption', '')
+            caption_plain, caption_entities = self.apply_premium_emojis(caption_text)
+            if not with_entities:
+                caption_entities = None
+            if media_item['type'] == 'photo':
+                media = InputMediaPhoto(
+                    media=media_item['media'],
+                    caption=caption_plain if (i == 0 and caption_plain) else None,
+                    caption_entities=caption_entities if (i == 0 and caption_entities) else None,
+                    parse_mode=None
+                )
+            elif media_item['type'] == 'video':
+                media = InputMediaVideo(
+                    media=media_item['media'],
+                    caption=caption_plain if (i == 0 and caption_plain) else None,
+                    caption_entities=caption_entities if (i == 0 and caption_entities) else None,
+                    parse_mode=None
+                )
+            elif media_item['type'] == 'document':
+                media = InputMediaDocument(
+                    media=media_item['media'],
+                    caption=caption_plain if (i == 0 and caption_plain) else None,
+                    caption_entities=caption_entities if (i == 0 and caption_entities) else None,
+                    parse_mode=None
+                )
+            else:
+                media = InputMediaPhoto(
+                    media=media_item['media'],
+                    caption=caption_plain if (i == 0 and caption_plain) else None,
+                    caption_entities=caption_entities if (i == 0 and caption_entities) else None,
+                    parse_mode=None
+                )
+            telegram_media.append(media)
+        return telegram_media
+
+    async def send_single_media(self, context, chat_id, media_type, media_file, caption_plain, caption_entities):
+        """Send one media item with premium caption entities; fall back without on BadRequest."""
+        kwargs = dict(chat_id=chat_id, parse_mode=None)
+        try:
+            if media_type == 'photo':
+                return await context.bot.send_photo(photo=media_file, caption=caption_plain, caption_entities=caption_entities, **kwargs)
+            if media_type == 'video':
+                return await context.bot.send_video(video=media_file, caption=caption_plain, caption_entities=caption_entities, **kwargs)
+            if media_type == 'document':
+                return await context.bot.send_document(document=media_file, caption=caption_plain, caption_entities=caption_entities, **kwargs)
+            if media_type == 'animation':
+                return await context.bot.send_animation(animation=media_file, caption=caption_plain, caption_entities=caption_entities, **kwargs)
+            return None
+        except BadRequest:
+            if not caption_entities:
+                raise
+            logging.warning("⚠️ Premium emojis rejected in caption, retrying with regular emojis")
+            if media_type == 'photo':
+                return await context.bot.send_photo(photo=media_file, caption=caption_plain, **kwargs)
+            if media_type == 'video':
+                return await context.bot.send_video(video=media_file, caption=caption_plain, **kwargs)
+            if media_type == 'document':
+                return await context.bot.send_document(document=media_file, caption=caption_plain, **kwargs)
+            if media_type == 'animation':
+                return await context.bot.send_animation(animation=media_file, caption=caption_plain, **kwargs)
+            return None
 
     def format_with_emojis(self, text, for_channel=False):
         """Convert stored text with placeholders to emojis for sending"""
@@ -976,79 +1152,40 @@ class WinGoBotEnhanced:
 
     async def send_message_with_retry(self, context: ContextTypes.DEFAULT_TYPE, chat_id, text=None, max_retries=3, for_channel=False, media_type=None, media_file=None, caption=None, media_group=None):
         """Send message with retry logic - everything is sent via the bot itself.
-        (for_channel is kept for backwards compatibility with the old user-account flow.)"""
+        Premium custom emojis are used everywhere and the bot automatically falls back
+        to regular emojis if Telegram rejects them (e.g. channels without support)."""
 
         for attempt in range(max_retries):
             try:
                 if media_group and len(media_group) > 1:
                     logging.info(f"📸 Sending media group with {len(media_group)} items via bot to {chat_id}")
 
-                    telegram_media = []
-                    for i, media_item in enumerate(media_group):
-                        caption_text = media_item.get('caption', '')
+                    telegram_media = self.build_media_group_inputs(media_group, with_entities=True)
 
-                        if caption_text:
-                            caption_text = self.format_with_emojis(caption_text)
-
-                        if media_item['type'] == 'photo':
-                            media = InputMediaPhoto(
-                                media=media_item['media'],
-                                caption=caption_text if i == 0 else None,
-                                parse_mode=ParseMode.HTML if caption_text else None
-                            )
-                        elif media_item['type'] == 'video':
-                            media = InputMediaVideo(
-                                media=media_item['media'],
-                                caption=caption_text if i == 0 else None,
-                                parse_mode=ParseMode.HTML if caption_text else None
-                            )
-                        elif media_item['type'] == 'document':
-                            media = InputMediaDocument(
-                                media=media_item['media'],
-                                caption=caption_text if i == 0 else None,
-                                parse_mode=ParseMode.HTML if caption_text else None
-                            )
-                        telegram_media.append(media)
-
-                    result = await context.bot.send_media_group(
-                        chat_id=chat_id,
-                        media=telegram_media
-                    )
+                    try:
+                        result = await context.bot.send_media_group(
+                            chat_id=chat_id,
+                            media=telegram_media
+                        )
+                    except BadRequest:
+                        logging.warning("⚠️ Premium emojis rejected in media group, retrying with regular emojis")
+                        telegram_media = self.build_media_group_inputs(media_group, with_entities=False)
+                        result = await context.bot.send_media_group(
+                            chat_id=chat_id,
+                            media=telegram_media
+                        )
                     logging.info(f"✅ Media group sent to {chat_id}")
                     return result
 
                 elif media_type and media_file:
                     if caption:
-                        caption = self.format_with_emojis(caption)
+                        caption_plain, caption_entities = self.apply_premium_emojis(caption)
+                    else:
+                        caption_plain, caption_entities = caption, None
 
-                    if media_type == 'photo':
-                        result = await context.bot.send_photo(
-                            chat_id=chat_id,
-                            photo=media_file,
-                            caption=caption,
-                            parse_mode=ParseMode.HTML if caption else None
-                        )
-                    elif media_type == 'video':
-                        result = await context.bot.send_video(
-                            chat_id=chat_id,
-                            video=media_file,
-                            caption=caption,
-                            parse_mode=ParseMode.HTML if caption else None
-                        )
-                    elif media_type == 'document':
-                        result = await context.bot.send_document(
-                            chat_id=chat_id,
-                            document=media_file,
-                            caption=caption,
-                            parse_mode=ParseMode.HTML if caption else None
-                        )
-                    elif media_type == 'animation':
-                        result = await context.bot.send_animation(
-                            chat_id=chat_id,
-                            animation=media_file,
-                            caption=caption,
-                            parse_mode=ParseMode.HTML if caption else None
-                        )
+                    result = await self.send_single_media(
+                        context, chat_id, media_type, media_file, caption_plain, caption_entities
+                    )
                     logging.info(f"✅ Media sent to {chat_id}")
                     return result
 
@@ -1057,20 +1194,26 @@ class WinGoBotEnhanced:
                         logging.error("❌ Text is empty!")
                         return False
 
-                    final_text = self.format_with_emojis(text)
+                    plain_text, entities = self.apply_premium_emojis(text)
 
-                    # Clean HTML tags for regular bot
-                    clean_text = re.sub(r'<emoji id=\d+>([^<]+)</emoji>', r'\1', final_text)
-
-                    if not clean_text or not clean_text.strip():
+                    if not plain_text or not plain_text.strip():
                         logging.error("❌ Clean text is empty!")
                         return False
 
-                    result = await context.bot.send_message(
-                        chat_id=chat_id,
-                        text=clean_text,
-                        parse_mode=None
-                    )
+                    try:
+                        result = await context.bot.send_message(
+                            chat_id=chat_id,
+                            text=plain_text,
+                            entities=entities,
+                            parse_mode=None
+                        )
+                    except BadRequest:
+                        logging.warning("⚠️ Premium emojis rejected, retrying with regular emojis")
+                        result = await context.bot.send_message(
+                            chat_id=chat_id,
+                            text=plain_text,
+                            parse_mode=None
+                        )
                     logging.info(f"✅ Text message sent to {chat_id}")
                     return result
 
@@ -2513,10 +2656,10 @@ class WinGoBotEnhanced:
 
     async def start(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         if update.effective_user.id not in self.config['admin_ids']:
-            await update.message.reply_text("Access denied contact admin @aviii566")
+            await self.reply_premium(update.message, "Access denied contact admin @aviii566")
             return
             
-        await update.message.reply_text(
+        await self.reply_premium(update.message, 
             "🤖 WinGo Bot Admin Panel\n\n"
             "🎯 REAL AI PATTERN RECOGNITION\n"
             "• GPT-4/Claude like pattern learning\n"
@@ -2534,7 +2677,7 @@ class WinGoBotEnhanced:
         await query.answer()
         
         if query.from_user.id not in self.config['admin_ids']:
-            await query.edit_message_text("Not authorized")
+            await self.edit_premium(query, "Not authorized")
             return
             
         data = query.data
@@ -2542,7 +2685,7 @@ class WinGoBotEnhanced:
         
         try:
             if data == 'main_menu':
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     "🤖 WinGo Bot Admin Panel\n\n"
                     "🎯 REAL AI PATTERN RECOGNITION\n"
                     "• GPT-4/Claude like pattern learning\n"
@@ -2557,13 +2700,13 @@ class WinGoBotEnhanced:
                 
             elif data == 'templates_menu':
                 if not self.active_channels:
-                    await query.edit_message_text(
+                    await self.edit_premium(query, 
                         "❌ No channels added yet!\n\nPlease add a channel first.",
                         reply_markup=self.get_keyboard('main')
                     )
                     return
                     
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     "📝 Select a channel to edit templates:",
                     reply_markup=self.get_keyboard('templates_menu')
                 )
@@ -2610,12 +2753,13 @@ class WinGoBotEnhanced:
 • Session: {current_session}
 • Time: {current_hour:02d}:{current_minute:02d}
 • Status: {'🟢 ACTIVE' if is_operational else '🔴 SLEEP'}
-• AI Status: {'🟢 Learning' if self.ai_total_predictions > 0 else '🟡 Training'}"""
+• AI Status: {'🟢 Learning' if self.ai_total_predictions > 0 else '🟡 Training'}
+• Premium Emojis: 💎 Enabled (Bot API 9.4+)"""
                 
-                await query.edit_message_text(stats_text, reply_markup=self.get_keyboard('main'))
+                await self.edit_premium(query, stats_text, reply_markup=self.get_keyboard('main'))
                 
             elif data == 'ai_management':
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     "🤖 AI Pattern Recognition Management\n\n"
                     "🎯 REAL AI Learning System\n"
                     "• Learns from every prediction\n"
@@ -2652,11 +2796,11 @@ class WinGoBotEnhanced:
 • Zigzag Patterns: {self.pattern_types['zigzag']}
 • Cluster Patterns: {self.pattern_types['cluster']}"""
                 
-                await query.edit_message_text(stats_text, reply_markup=self.get_keyboard('ai_management'))
+                await self.edit_premium(query, stats_text, reply_markup=self.get_keyboard('ai_management'))
                 
             elif data == 'view_patterns':
                 if not self.pattern_database:
-                    await query.edit_message_text(
+                    await self.edit_premium(query, 
                         "❌ No patterns learned yet!\n\n"
                         "AI needs more data to learn patterns.",
                         reply_markup=self.get_keyboard('ai_management')
@@ -2682,12 +2826,12 @@ class WinGoBotEnhanced:
                 
                 patterns_text += f"Total Patterns: {len(self.pattern_database)}"
                 
-                await query.edit_message_text(patterns_text, reply_markup=self.get_keyboard('ai_management'))
+                await self.edit_premium(query, patterns_text, reply_markup=self.get_keyboard('ai_management'))
                 
             elif data == 'retrain_ai':
-                await query.edit_message_text("🔄 Retraining AI model...")
+                await self.edit_premium(query, "🔄 Retraining AI model...")
                 self.retrain_ai_model()
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     f"✅ AI Model retrained!\n"
                     f"Learning Cycle: {self.ai_learning_cycles}\n"
                     f"Accuracy: {self.ai_accuracy:.2%}",
@@ -2699,7 +2843,7 @@ class WinGoBotEnhanced:
                     [InlineKeyboardButton("✅ Yes, Clear All", callback_data="confirm_clear_ai_data")],
                     [InlineKeyboardButton("❌ No, Keep Data", callback_data="ai_management")]
                 ])
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     "⚠️ WARNING: Clear ALL AI Learning Data?\n\n"
                     "This will reset:\n"
                     "• All learned patterns\n"
@@ -2723,7 +2867,7 @@ class WinGoBotEnhanced:
                 
                 self.save_ai_model()
                 
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     "✅ All AI data cleared!\n"
                     "AI will start learning from scratch.",
                     reply_markup=self.get_keyboard('ai_management')
@@ -2731,7 +2875,7 @@ class WinGoBotEnhanced:
                 
             elif data == 'pattern_analysis':
                 if not self.ai_prediction_history:
-                    await query.edit_message_text(
+                    await self.edit_premium(query, 
                         "❌ No prediction history yet!\n"
                         "AI needs to make more predictions.",
                         reply_markup=self.get_keyboard('ai_management')
@@ -2775,17 +2919,17 @@ class WinGoBotEnhanced:
 • {'✅ AI is performing well' if recent_accuracy > 65 else '⚠️ AI needs more training'}
 • {'✅ Confidence is high' if getattr(self, 'last_ai_confidence', 0) > 0.7 else '⚠️ Low confidence predictions'}"""
                 
-                await query.edit_message_text(analysis_text, reply_markup=self.get_keyboard('ai_management'))
+                await self.edit_premium(query, analysis_text, reply_markup=self.get_keyboard('ai_management'))
                 
             elif data == 'prediction_control':
                 if not self.active_channels:
-                    await query.edit_message_text(
+                    await self.edit_premium(query, 
                         "❌ No channels added yet!\n\nPlease add a channel first.",
                         reply_markup=self.get_keyboard('main')
                     )
                     return
                     
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     "⏯️ Prediction Control\n\n"
                     "Control predictions for each channel individually:\n"
                     "• 🟢 = Predictions Active\n"
@@ -2799,7 +2943,7 @@ class WinGoBotEnhanced:
                 new_status = self.toggle_channel_prediction(channel_id)
                 status_text = "🟢 ACTIVATED" if new_status else "⏸️ PAUSED"
                 
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     f"✅ Predictions {status_text} for {channel_id}",
                     reply_markup=self.get_keyboard('prediction_control')
                 )
@@ -2809,7 +2953,7 @@ class WinGoBotEnhanced:
                 new_status = self.toggle_channel_prediction(channel_id)
                 status_text = "🟢 ACTIVATED" if new_status else "⏸️ PAUSED"
                 
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     f"✅ Predictions {status_text} for {channel_id}",
                     reply_markup=self.get_keyboard('channel_config', channel_id)
                 )
@@ -2818,7 +2962,7 @@ class WinGoBotEnhanced:
                 for channel_id in self.active_channels:
                     self.set_channel_prediction_status(channel_id, True)
                 
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     "✅ All channel predictions STARTED!",
                     reply_markup=self.get_keyboard('prediction_control')
                 )
@@ -2827,26 +2971,26 @@ class WinGoBotEnhanced:
                 for channel_id in self.active_channels:
                     self.set_channel_prediction_status(channel_id, False)
                 
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     "⏸️ All channel predictions PAUSED!",
                     reply_markup=self.get_keyboard('prediction_control')
                 )
                 
             elif data == 'select_channel_config':
                 if not self.active_channels:
-                    await query.edit_message_text(
+                    await self.edit_premium(query, 
                         "❌ No channels added yet!\n\nPlease add a channel first.",
                         reply_markup=self.get_keyboard('main')
                     )
                     return
                     
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     "📢 Select a channel to configure:",
                     reply_markup=self.get_keyboard('select_channel')
                 )
                 
             elif data == 'custom_break_menu':
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     "🎨 Multiple Custom Break Messages\n\n"
                     "Manage multiple custom messages that will be sent after break messages.\n"
                     "You can set different messages for each channel!\n\n"
@@ -2863,20 +3007,20 @@ class WinGoBotEnhanced:
                 
             elif data == 'select_channel_custom_break':
                 if not self.active_channels:
-                    await query.edit_message_text(
+                    await self.edit_premium(query, 
                         "❌ No channels added yet!",
                         reply_markup=self.get_keyboard('custom_break_menu')
                     )
                     return
                     
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     "📢 Select a channel to configure multiple custom break messages:",
                     reply_markup=self.get_keyboard('select_channel_custom_break')
                 )
                 
             elif data == 'view_all_custom_break':
                 if not self.custom_break_messages:
-                    await query.edit_message_text(
+                    await self.edit_premium(query, 
                         "❌ No custom break messages set!",
                         reply_markup=self.get_keyboard('custom_break_menu')
                     )
@@ -2902,13 +3046,13 @@ class WinGoBotEnhanced:
                 
                 messages_text += f"\n📊 Total: {total_messages} messages"
                 
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     messages_text,
                     reply_markup=self.get_keyboard('custom_break_menu')
                 )
                 
             elif data == 'toggle_break_mode':
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     "🔄 Toggle Break Message Mode\n\n"
                     "This affects all channels:\n"
                     "• Sequential: Send messages in order\n"
@@ -2928,7 +3072,7 @@ class WinGoBotEnhanced:
                     channel_config['custom_break_mode'] = mode
                     self.update_channel_config(channel_id, channel_config)
                 
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     f"✅ All channels set to {mode} mode!",
                     reply_markup=self.get_keyboard('custom_break_menu')
                 )
@@ -2947,7 +3091,7 @@ Prediction Status: {status_text}
 
 Select what you want to configure:"""
                 
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     config_text,
                     reply_markup=self.get_keyboard('channel_config', channel_id)
                 )
@@ -2976,7 +3120,7 @@ Select what you want to configure:"""
                 
                 template_display = template_names.get(template_key, template_key)
                 
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     f"✏️ Edit {template_display} for {channel_id}\n\n"
                     f"🎯 Use placeholders for emojis: {{crown}}, {{sparkles}}, {{check}}, {{chart}}, {{link}}, {{money}}, {{rocket}}, {{fire}}, {{star}}, {{target}}, {{trophy}}, {{gift}}, {{lightning}}, {{warning}}, {{clock}}, {{moon}}, {{sun}}, {{coffee}}, {{sleep}}, {{break_icon}}, {{reload}}, {{party}}, {{star2}}\n\n"
                     f"Current template:\n{template_preview}\n\n"
@@ -3007,7 +3151,7 @@ Delay: {delay} minutes after break
 
 Options:"""
                 
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     setup_text,
                     reply_markup=self.get_keyboard('custom_break_setup', channel_id)
                 )
@@ -3020,7 +3164,7 @@ Options:"""
                 self.update_channel_config(channel_id, channel_config)
                 
                 status = "enabled" if channel_config['custom_break_enabled'] else "disabled"
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     f"✅ Custom break messages {status} for {channel_id}",
                     reply_markup=self.get_keyboard('custom_break_setup', channel_id)
                 )
@@ -3030,7 +3174,7 @@ Options:"""
                 messages = self.get_custom_break_messages(channel_id)
                 
                 if not messages:
-                    await query.edit_message_text(
+                    await self.edit_premium(query, 
                         f"❌ No custom break messages set for {channel_id}",
                         reply_markup=self.get_keyboard('custom_break_setup', channel_id)
                     )
@@ -3047,7 +3191,7 @@ Options:"""
                     messages_text += f"• Text: {text_len} chars\n"
                     messages_text += f"• Preview: {preview}\n\n"
                 
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     messages_text,
                     reply_markup=self.get_keyboard('custom_break_setup', channel_id)
                 )
@@ -3056,7 +3200,7 @@ Options:"""
                 channel_id = data.split(':', 1)[1]
                 self.user_state[chat_id] = f'awaiting_new_message_name:{channel_id}'
                 
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     f"➕ Add New Custom Break Message for {channel_id}\n\n"
                     f"🎯 REAL AI PATTERN RECOGNITION ACTIVE\n"
                     f"• AI Accuracy: {self.ai_accuracy:.2%}\n\n"
@@ -3072,7 +3216,7 @@ Options:"""
                 
                 message_data = self.get_custom_break_message_by_index(channel_id, message_index)
                 if not message_data:
-                    await query.edit_message_text(
+                    await self.edit_premium(query, 
                         f"❌ Message not found!",
                         reply_markup=self.get_keyboard('custom_break_setup', channel_id)
                     )
@@ -3082,7 +3226,7 @@ Options:"""
                 media_count = len(message_data.get('media_items', []))
                 text_len = len(message_data.get('text_content', ''))
                 
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     f"✏️ Edit Message: {message_name}\n\n"
                     f"Media: {media_count} items\n"
                     f"Text: {text_len} characters\n\n"
@@ -3098,7 +3242,7 @@ Options:"""
                 
                 self.user_state[chat_id] = f'awaiting_edit_message_media:{channel_id}:{message_index}'
                 
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     f"🖼️ Edit Media for Message {message_index+1}\n\n"
                     f"Send photos, videos, or ANY file type to replace current media.\n"
                     f"You can send multiple files.\n\n"
@@ -3120,12 +3264,12 @@ Options:"""
                 if message_data:
                     message_data['media_items'] = []
                     self.update_custom_break_message(channel_id, message_index, message_data)
-                    await query.edit_message_text(
+                    await self.edit_premium(query, 
                         f"✅ All media cleared from message {message_index+1}",
                         reply_markup=self.get_keyboard('edit_message', channel_id, message_index)
                     )
                 else:
-                    await query.edit_message_text(
+                    await self.edit_premium(query, 
                         f"❌ Message not found!",
                         reply_markup=self.get_keyboard('custom_break_setup', channel_id)
                     )
@@ -3140,7 +3284,7 @@ Options:"""
                 message_data = self.get_custom_break_message_by_index(channel_id, message_index)
                 current_text = message_data.get('text_content', '') if message_data else ''
                 
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     f"📝 Edit Text for Message {message_index+1}\n\n"
                     f"🎯 AI Pattern Detection Active\n"
                     f"Use placeholders: {{crown}}, {{sparkles}}, {{check}}, {{chart}}, {{link}}, {{money}}, {{rocket}}, {{fire}}, {{star}}, {{target}}, {{trophy}}, {{gift}}, {{lightning}}, {{warning}}, {{clock}}, {{moon}}, {{sun}}, {{coffee}}, {{sleep}}, {{break_icon}}, {{reload}}, {{party}}, {{star2}}\n\n"
@@ -3156,7 +3300,7 @@ Options:"""
                 
                 message_data = self.get_custom_break_message_by_index(channel_id, message_index)
                 if not message_data:
-                    await query.edit_message_text(
+                    await self.edit_premium(query, 
                         f"❌ Message not found!",
                         reply_markup=self.get_keyboard('custom_break_setup', channel_id)
                     )
@@ -3177,7 +3321,7 @@ Text Preview (with premium emojis):
 
 Would you like to test send this message?"""
                 
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     preview_text,
                     reply_markup=InlineKeyboardMarkup([
                         [InlineKeyboardButton("🚀 Test Send", callback_data=f"test_send_message:{channel_id}:{message_index}")],
@@ -3192,15 +3336,15 @@ Would you like to test send this message?"""
                 
                 message_data = self.get_custom_break_message_by_index(channel_id, message_index)
                 if message_data:
-                    await query.edit_message_text("🚀 Sending test message...")
+                    await self.edit_premium(query, "🚀 Sending test message...")
                     await self.send_custom_break_message(context, channel_id, message_data, message_index)
-                    await query.edit_message_text(
+                    await self.edit_premium(query, 
                         f"✅ Test message sent to {channel_id}!\n"
                         f"🎯 Premium emojis were used if available.",
                         reply_markup=self.get_keyboard('edit_message', channel_id, message_index)
                     )
                 else:
-                    await query.edit_message_text(
+                    await self.edit_premium(query, 
                         f"❌ Message not found!",
                         reply_markup=self.get_keyboard('custom_break_setup', channel_id)
                     )
@@ -3210,13 +3354,13 @@ Would you like to test send this message?"""
                 messages = self.get_custom_break_messages(channel_id)
                 
                 if not messages:
-                    await query.edit_message_text(
+                    await self.edit_premium(query, 
                         f"❌ No messages to edit!\n\nAdd a message first.",
                         reply_markup=self.get_keyboard('custom_break_setup', channel_id)
                     )
                     return
                 
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     f"✏️ Select Message to Edit for {channel_id}",
                     reply_markup=self.get_keyboard('select_message_edit', channel_id)
                 )
@@ -3226,13 +3370,13 @@ Would you like to test send this message?"""
                 messages = self.get_custom_break_messages(channel_id)
                 
                 if not messages:
-                    await query.edit_message_text(
+                    await self.edit_premium(query, 
                         f"❌ No messages to delete!",
                         reply_markup=self.get_keyboard('custom_break_setup', channel_id)
                     )
                     return
                 
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     f"🗑️ Delete Message for {channel_id}\n\n"
                     f"Select which message to delete:",
                     reply_markup=self.get_keyboard('select_message_delete', channel_id)
@@ -3244,12 +3388,12 @@ Would you like to test send this message?"""
                 message_index = int(parts[2])
                 
                 if self.delete_custom_break_message(channel_id, message_index):
-                    await query.edit_message_text(
+                    await self.edit_premium(query, 
                         f"✅ Message {message_index+1} deleted for {channel_id}",
                         reply_markup=self.get_keyboard('custom_break_setup', channel_id)
                     )
                 else:
-                    await query.edit_message_text(
+                    await self.edit_premium(query, 
                         f"❌ Failed to delete message!",
                         reply_markup=self.get_keyboard('custom_break_setup', channel_id)
                     )
@@ -3258,12 +3402,12 @@ Would you like to test send this message?"""
                 channel_id = data.split(':', 1)[1]
                 
                 if self.delete_custom_break_message(channel_id):
-                    await query.edit_message_text(
+                    await self.edit_premium(query, 
                         f"✅ ALL messages deleted for {channel_id}",
                         reply_markup=self.get_keyboard('custom_break_setup', channel_id)
                     )
                 else:
-                    await query.edit_message_text(
+                    await self.edit_premium(query, 
                         f"❌ No messages to delete!",
                         reply_markup=self.get_keyboard('custom_break_setup', channel_id)
                     )
@@ -3277,7 +3421,7 @@ Would you like to test send this message?"""
                 self.update_channel_config(channel_id, channel_config)
                 
                 mode_text = "Sequential" if new_mode == 'sequential' else "Random"
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     f"✅ Break message mode set to {mode_text} for {channel_id}",
                     reply_markup=self.get_keyboard('custom_break_setup', channel_id)
                 )
@@ -3288,7 +3432,7 @@ Would you like to test send this message?"""
                 
                 current_delay = self.get_channel_config(channel_id).get('custom_break_delay', 5)
                 
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     f"⏰ Set Custom Break Message Delay for {channel_id}\n\n"
                     f"Current delay: {current_delay} minutes\n\n"
                     f"Enter the delay in minutes (1-60) after break message when the custom messages should be sent:",
@@ -3309,7 +3453,7 @@ Current Configuration:
 
 Select what to change:"""
                 
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     links_text,
                     reply_markup=self.get_keyboard('links_setup', channel_id)
                 )
@@ -3337,7 +3481,7 @@ Use placeholders for emojis: {{crown}}, {{sparkles}}, {{check}}, {{chart}}, {{li
 
 Select which template to edit:"""
                 
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     templates_text,
                     reply_markup=self.get_keyboard('templates_setup', channel_id)
                 )
@@ -3363,7 +3507,7 @@ Select which template to edit:"""
                     [InlineKeyboardButton("🔙 Back to Channel", callback_data=f"channel_config:{channel_id}")]
                 ]
                 
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     f"✅ Links display {status} for {channel_id}",
                     reply_markup=InlineKeyboardMarkup(toggle_menu)
                 )
@@ -3389,7 +3533,7 @@ Select which template to edit:"""
                     [InlineKeyboardButton("🔙 Back to Channel", callback_data=f"channel_config:{channel_id}")]
                 ]
                 
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     f"✅ Promo text display {status} for {channel_id}",
                     reply_markup=InlineKeyboardMarkup(toggle_menu)
                 )
@@ -3412,12 +3556,12 @@ Current Status:
 • Show Promo Text: {'✅ Enabled' if channel_config['show_promo'] else '❌ Disabled'}
 • Custom Break: {'✅ Enabled' if channel_config.get('custom_break_enabled', False) else '❌ Disabled'}
 • Break Mode: {'🔄 Sequential' if channel_config.get('custom_break_mode', 'sequential') == 'sequential' else '🎲 Random'}
-• Emojis: ✅ Bot Sending (Regular Emojis)
+• Emojis: 💎 Premium (auto fallback to regular)
 • AI Pattern Detection: ✅ Enabled
 
 Toggle features on/off:"""
                 
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     features_text,
                     reply_markup=self.get_keyboard('toggle_features', channel_id)
                 )
@@ -3462,7 +3606,7 @@ Templates Preview:
 • Break: {self.get_channel_template(channel_id, 'break_message')[:50]}...
 • New Session: {self.get_channel_template(channel_id, 'new_session')[:50]}..."""
                 
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     config_text,
                     reply_markup=self.get_keyboard('channel_config', channel_id)
                 )
@@ -3498,7 +3642,7 @@ New Session Template:
 
 Use the templates menu to edit any of these."""
                 
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     templates_text,
                     reply_markup=self.get_keyboard('templates_setup', channel_id)
                 )
@@ -3508,7 +3652,7 @@ Use the templates menu to edit any of these."""
                 self.user_state[chat_id] = f'awaiting_register_link:{channel_id}'
                 
                 channel_config = self.get_channel_config(channel_id)
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     f"✏️ Change Register Link for {channel_id}\n\n"
                     f"Current: {channel_config['register_link']}\n\n"
                     f"Please send the new register link:",
@@ -3520,7 +3664,7 @@ Use the templates menu to edit any of these."""
                 self.user_state[chat_id] = f'awaiting_promo_text:{channel_id}'
                 
                 channel_config = self.get_channel_config(channel_id)
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     f"📢 Change Promo Text for {channel_id}\n\n"
                     f"🎯 AI Pattern Detection Active\n"
                     f"Use placeholders: {{gift}}, {{money}}, {{rocket}}, {{fire}}, {{star}}, {{party}}\n\n"
@@ -3532,7 +3676,7 @@ Use the templates menu to edit any of these."""
                 
             elif data == 'add_channel':
                 self.user_state[chat_id] = 'awaiting_add_channel'
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     "➕ Add New Channel\n\n"
                     "Send channel username (@mychannel) or numeric ID (-1001234567890):\n\n"
                     "User account must be a member of the channel to send messages!",
@@ -3541,13 +3685,13 @@ Use the templates menu to edit any of these."""
                 
             elif data == 'remove_channel':
                 if not self.active_channels:
-                    await query.edit_message_text(
+                    await self.edit_premium(query, 
                         "❌ No channels to remove!",
                         reply_markup=self.get_keyboard('main')
                     )
                     return
                     
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     "🗑️ Remove Channel\n\nSelect channel to remove:",
                     reply_markup=self.get_keyboard('remove_channel')
                 )
@@ -3566,18 +3710,18 @@ Use the templates menu to edit any of these."""
                         del self.custom_break_schedules[channel_id]
                     self.save_config()
                     
-                    await query.edit_message_text(
+                    await self.edit_premium(query, 
                         f"✅ Channel {channel_id} removed successfully!",
                         reply_markup=self.get_keyboard('main')
                     )
                 else:
-                    await query.edit_message_text(
+                    await self.edit_premium(query, 
                         f"❌ Channel {channel_id} not found!",
                         reply_markup=self.get_keyboard('main')
                     )
                 
             elif data == 'advanced':
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     "🔄 Advanced Options",
                     reply_markup=self.get_keyboard('advanced')
                 )
@@ -3607,20 +3751,20 @@ Use the templates menu to edit any of these."""
                 self.break_message_sent = False
                 self.last_result_was_win = False
                 self.big_small_history.clear()
-                await query.edit_message_text(
+                await self.edit_premium(query, 
                     "✅ Session reset complete!",
                     reply_markup=self.get_keyboard('advanced')
                 )
                 
             elif data == 'restart_bot':
-                await query.edit_message_text("🔄 Restarting bot...")
+                await self.edit_premium(query, "🔄 Restarting bot...")
                 raise SystemExit(1)
                     
         except Exception as e:
             logging.error(f"Callback error: {e}")
             import traceback
             logging.error(traceback.format_exc())
-            await query.edit_message_text(
+            await self.edit_premium(query, 
                 f"❌ Error: {str(e)}",
                 reply_markup=self.get_keyboard('main')
             )
@@ -3661,14 +3805,14 @@ Use the templates menu to edit any of these."""
                 
                 template_display = template_names.get(template_key, template_key)
                 
-                await message.reply_text(
+                await self.reply_premium(message, 
                     f"✅ {template_display} template updated for {channel_id}!\n"
                     f"🎯 Emojis were auto-converted to placeholders.\n"
-                    f"🎯 Emojis will be applied automatically when sending."
+                    f"💎 Premium emojis will be applied automatically when sending."
                 )
                 del self.user_state[chat_id]
             else:
-                await message.reply_text("❌ Template text cannot be empty!")
+                await self.reply_premium(message, "❌ Template text cannot be empty!")
         
         # Add channel
         elif state == 'awaiting_add_channel' and text:
@@ -3679,16 +3823,16 @@ Use the templates menu to edit any of these."""
                         self.channel_prediction_status[text] = True
                         self.save_config()
                         
-                        await message.reply_text(f"✅ Channel {text} added successfully!\n\nNote: Make the bot an admin of this channel so it can post messages.")
+                        await self.reply_premium(message, f"✅ Channel {text} added successfully!\n\nNote: Make the bot an admin of this channel so it can post messages.")
                         logging.info(f"✅ Channel added: {text}")
                         
                     except Exception as e:
-                        await message.reply_text(f"❌ Cannot add channel: {str(e)}")
+                        await self.reply_premium(message, f"❌ Cannot add channel: {str(e)}")
                         logging.error(f"❌ Failed to add channel: {e}")
                 else:
-                    await message.reply_text("❌ Channel already exists!")
+                    await self.reply_premium(message, "❌ Channel already exists!")
             else:
-                await message.reply_text("❌ Invalid format! Must start with @ or be numeric ID")
+                await self.reply_premium(message, "❌ Invalid format! Must start with @ or be numeric ID")
             del self.user_state[chat_id]
             
         # Handle message name for new custom break message
@@ -3706,7 +3850,7 @@ Use the templates menu to edit any of these."""
             
             self.user_state[chat_id] = f'awaiting_new_message_media:{channel_id}:{message_index}'
             
-            await message.reply_text(
+            await self.reply_premium(message, 
                 f"✅ Message '{message_name}' created!\n\n"
                 f"🎯 Now, send photos, videos, or ANY file type for this message.\n"
                 f"🎯 AI Pattern Detection Active\n\n"
@@ -3723,7 +3867,7 @@ Use the templates menu to edit any of these."""
             
             if text == '/skip':
                 self.user_state[chat_id] = f'awaiting_new_message_text:{channel_id}:{message_index}'
-                await message.reply_text(
+                await self.reply_premium(message, 
                     f"⏭️ Skipped media.\n\n"
                     f"🎯 Now send the text message for '{message_data.get('name', 'New Message')}'.\n"
                     f"🎯 AI Pattern Detection Active\n"
@@ -3774,7 +3918,7 @@ Use the templates menu to edit any of these."""
                     'file_id': message.animation.file_id
                 }
             else:
-                await message.reply_text("❌ Unsupported file type!")
+                await self.reply_premium(message, "❌ Unsupported file type!")
                 return
             
             if media_item:
@@ -3785,7 +3929,7 @@ Use the templates menu to edit any of these."""
                 file_type = media_item.get('type', 'file')
                 file_name = media_item.get('file_name', f"{file_type} {media_count}")
                 
-                await message.reply_text(
+                await self.reply_premium(message, 
                     f"✅ {file_type.upper()} added: {file_name}\n"
                     f"Total files: {media_count}\n\n"
                     f"Send more files or type /done to finish adding media."
@@ -3802,7 +3946,7 @@ Use the templates menu to edit any of these."""
             
             self.user_state[chat_id] = f'awaiting_new_message_text:{channel_id}:{message_index}'
             
-            await message.reply_text(
+            await self.reply_premium(message, 
                 f"✅ Added {media_count} media items.\n\n"
                 f"🎯 Now send the text message for '{message_data.get('name', 'New Message')}'.\n"
                 f"🎯 AI Pattern Detection Active\n"
@@ -3820,7 +3964,7 @@ Use the templates menu to edit any of these."""
             
             if text == '/skip':
                 message_data['text_content'] = ''
-                await message.reply_text(
+                await self.reply_premium(message, 
                     f"✅ Message '{message_data.get('name', 'New Message')}' created successfully!\n\n"
                     f"• Media: {len(message_data.get('media_items', []))} items\n"
                     f"• Text: None (media only)\n\n"
@@ -3849,7 +3993,7 @@ Use the templates menu to edit any of these."""
                 
                 response_text += f"\n\nMessage will be sent after break with a delay."
                 
-                await message.reply_text(response_text)
+                await self.reply_premium(message, response_text)
             
             self.update_custom_break_message(channel_id, message_index, message_data)
             del self.user_state[chat_id]
@@ -3862,7 +4006,7 @@ Use the templates menu to edit any of these."""
             
             message_data = self.get_custom_break_message_by_index(channel_id, message_index)
             if not message_data:
-                await message.reply_text("❌ Message not found!")
+                await self.reply_premium(message, "❌ Message not found!")
                 del self.user_state[chat_id]
                 return
             
@@ -3910,7 +4054,7 @@ Use the templates menu to edit any of these."""
                     'file_id': message.animation.file_id
                 }
             else:
-                await message.reply_text("❌ Unsupported file type!")
+                await self.reply_premium(message, "❌ Unsupported file type!")
                 return
             
             if media_item:
@@ -3921,7 +4065,7 @@ Use the templates menu to edit any of these."""
                 file_type = media_item.get('type', 'file')
                 file_name = media_item.get('file_name', f"{file_type} {media_count}")
                 
-                await message.reply_text(
+                await self.reply_premium(message, 
                     f"✅ {file_type.upper()} added: {file_name}\n"
                     f"Total files: {media_count}\n\n"
                     f"Send more files or type /done to finish."
@@ -3936,7 +4080,7 @@ Use the templates menu to edit any of these."""
             message_data = self.get_custom_break_message_by_index(channel_id, message_index)
             media_count = len(message_data.get('media_items', []))
             
-            await message.reply_text(
+            await self.reply_premium(message, 
                 f"✅ Media updated for message {message_index+1}!\n"
                 f"Total media items: {media_count}"
             )
@@ -3950,7 +4094,7 @@ Use the templates menu to edit any of these."""
             
             message_data = self.get_custom_break_message_by_index(channel_id, message_index)
             if not message_data:
-                await message.reply_text("❌ Message not found!")
+                await self.reply_premium(message, "❌ Message not found!")
                 del self.user_state[chat_id]
                 return
             
@@ -3972,7 +4116,7 @@ Use the templates menu to edit any of these."""
                 if len(emojis_converted) > 5:
                     response_text += f" and {len(emojis_converted) - 5} more"
             
-            await message.reply_text(response_text)
+            await self.reply_premium(message, response_text)
             del self.user_state[chat_id]
             
         # Break delay setup
@@ -3986,11 +4130,11 @@ Use the templates menu to edit any of these."""
                     channel_config['custom_break_delay'] = delay
                     self.update_channel_config(channel_id, channel_config)
                     
-                    await message.reply_text(f"✅ Custom break message delay set to {delay} minutes for {channel_id}!")
+                    await self.reply_premium(message, f"✅ Custom break message delay set to {delay} minutes for {channel_id}!")
                 else:
-                    await message.reply_text("❌ Delay must be between 1 and 60 minutes!")
+                    await self.reply_premium(message, "❌ Delay must be between 1 and 60 minutes!")
             except ValueError:
-                await message.reply_text("❌ Please enter a valid number!")
+                await self.reply_premium(message, "❌ Please enter a valid number!")
                 
             del self.user_state[chat_id]
             
@@ -3998,14 +4142,14 @@ Use the templates menu to edit any of these."""
         elif state.startswith('awaiting_register_link:') and text:
             channel_id = state.split(':', 1)[1]
             self.update_channel_config(channel_id, {'register_link': text})
-            await message.reply_text(f"✅ Register link updated for {channel_id}!")
+            await self.reply_premium(message, f"✅ Register link updated for {channel_id}!")
             del self.user_state[chat_id]
             
         elif state.startswith('awaiting_promo_text:') and text:
             channel_id = state.split(':', 1)[1]
             converted_text = self.auto_detect_and_convert_message(text)
             self.update_channel_config(channel_id, {'promotional_text': converted_text})
-            await message.reply_text(f"✅ Promotional text updated for {channel_id}!\n🎯 Emojis were auto-converted to placeholders.")
+            await self.reply_premium(message, f"✅ Promotional text updated for {channel_id}!\n🎯 Emojis were auto-converted to placeholders.")
             del self.user_state[chat_id]
 
     async def main_loop(self, context: ContextTypes.DEFAULT_TYPE):
@@ -4200,6 +4344,7 @@ Use the templates menu to edit any of these."""
         logging.info("⚡ AI: Auto-saves and retrains periodically")
         logging.info("💾 MongoDB: All data stored in MongoDB")
         logging.info("🤖 SENDING: All messages are sent by the bot itself (no user account login needed)")
+        logging.info("💎 PREMIUM EMOJIS: Enabled everywhere (channels + bot), auto fallback to regular emojis")
         logging.info("📝 TEMPLATES: All templates use placeholders, auto-converted to emojis")
         
         application.run_polling()
